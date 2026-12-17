@@ -5,7 +5,24 @@
 
 #define COMMAND_LENGTH 100
 
-void PrintBytemaps(EXT_BYTE_MAPS *bytemaps);
+/// Outputs the inode bitmap and the first 25 elements of the block bitmap
+void PrintBytemaps( EXT_BYTE_MAPS *bytemaps ) {
+    // Output the header and all elements of the inode bitmap
+    printf("Inodes:");
+    for (int i = 0; i < MAX_INODES; i++) {
+        // Here I print the value of each byte (1 - occupied, 0 - free)
+        printf(" %u", (unsigned int)bytemaps->bmap_inodes[i]);
+    }
+    printf("\n");
+
+    // Output the header for the first 25 elements of the block bitmap
+    printf("Blocks [0-25]:");
+    for (int i = 0; i <= 25 && i < MAX_PARTITION_BLOCKS; i++) {
+        // here print the state of each block from 0 to 25
+        printf(" %u", (unsigned int)bytemaps->bmap_blocks[i]);
+    }
+    printf("\n");
+}
 
 //Function that separates operation and arguments
 int CheckCommand(char *command, char *operation,
@@ -73,8 +90,48 @@ int FindFile(EXT_DIRECTORY_ENTRY *directory,
     return -1;
     }
 
+/// Lists the files in a directory (excluding the special '.' entry), along with their size, inode, and blocks
 void ListDirectory(EXT_DIRECTORY_ENTRY *directory,
-                   EXT_INODE_BLOCK *inode_block);
+                   EXT_INODE_BLOCK *inode_block) {
+    // iterate through all entries in the catalog
+    for (int i = 0; i < MAX_FILES; i++) {
+        unsigned short int inode_num = directory[i].inode_number;
+
+        // Skip empty entries, the root directory '.', and the directory's inode (2)
+        if (inode_num == NULL_INODE ||
+            directory[i].filename[0] == '\0' ||
+            strcmp(directory[i].filename, ".") == 0 ||
+            inode_num == 2) {
+            continue;
+        }
+
+        // We verify that the node number is within the permissible range
+        if (inode_num >= MAX_INODES) {
+            continue;
+        }
+
+        // Here obtain a pointer to the corresponding file inode
+        EXT_SIMPLE_INODE *inode = &inode_block->inode_list[inode_num];
+
+        // Display the filename, size in bytes, and inode number
+        printf("%s\n", directory[i].filename);
+        printf("\tsize: %u\n", inode->file_size);
+        printf("\tinode: %u\n", (unsigned int)inode_num);
+        printf("\tblocks:");
+
+        // retrieve the numbers of all data blocks occupied by this file (up to NULL_BLOCK)
+        for (int j = 0; j < MAX_INODE_BLOCKS; j++) {
+            unsigned short int block_num = inode->i_block[j];
+
+            if (block_num == NULL_BLOCK) {
+                break;
+            }
+
+            printf(" %u", (unsigned int)block_num);
+        }
+        printf("\n");
+    }
+}
 
 //Function to rename file connected to rename
 int RenameFile(EXT_DIRECTORY_ENTRY *directory,
@@ -250,6 +307,7 @@ int RemoveFile(EXT_DIRECTORY_ENTRY *directory,
     
     };
 
+/// Copies an existing file to a new file, allocating a free inode, data blocks, and a directory entry
 int CopyFile(EXT_DIRECTORY_ENTRY *directory,
              EXT_INODE_BLOCK *inodes,
              EXT_BYTE_MAPS *bytemaps,
@@ -257,7 +315,125 @@ int CopyFile(EXT_DIRECTORY_ENTRY *directory,
              EXT_DATA_BLOCK *memory_data,
              char *source_filename,
              char *destination_filename,
-             FILE *partition_file);
+             FILE *partition_file) {
+    // Check whether the source file exists
+    int src_inode_num = FindFile(directory, inodes, source_filename);
+    if (src_inode_num == -1) {
+        printf("Error: Source file doesn't exist\n");
+        return -1;
+    }
+
+    // We check whether a file with the destination name already exists
+    if (FindFile(directory, inodes, destination_filename) != -1) {
+        printf("Error: Destination file already exists\n");
+        return -1;
+    }
+
+    // here I check the length of the destination filename to ensure it fits into the directory buffer
+    if (strlen(destination_filename) >= MAX_FILENAME_LENGTH) {
+        printf("Error: Destination filename is too long\n");
+        return -1;
+    }
+
+    // look for the first available slot in the inode bitmap (starting from 3, since 0 and 1 are reserved, and 2 is a directory)
+    int dst_inode_num = -1;
+    for (int i = 3; i < MAX_INODES; i++) {
+        if (bytemaps->bmap_inodes[i] == 0) {
+            dst_inode_num = i;
+            break;
+        }
+    }
+    if (dst_inode_num == -1) {
+        printf("Error: No free inodes available\n");
+        return -1;
+    }
+
+    // Look for the first available slot in the directory
+    int dir_slot = -1;
+    for (int i = 0; i < MAX_FILES; i++) {
+        if (directory[i].inode_number == NULL_INODE ||
+            directory[i].filename[0] == '\0') {
+            dir_slot = i;
+            break;
+        }
+    }
+    if (dir_slot == -1) {
+        printf("Error: Directory is full\n");
+        return -1;
+    }
+
+    EXT_SIMPLE_INODE *src_inode = &inodes->inode_list[src_inode_num];
+    EXT_SIMPLE_INODE *dst_inode = &inodes->inode_list[dst_inode_num];
+
+    // calculate how many data blocks the source file occupies
+    int needed_blocks = 0;
+    for (int i = 0; i < MAX_INODE_BLOCKS; i++) {
+        if (src_inode->i_block[i] != NULL_BLOCK) {
+            needed_blocks++;
+        } 
+        else break;
+    }
+
+    // Check whether there are enough free blocks in the block bitmap for the copy.
+    int free_blocks_found = 0;
+    for (int b = FIRST_DATA_BLOCK; b < MAX_PARTITION_BLOCKS; b++) {
+        if (bytemaps->bmap_blocks[b] == 0) {
+            free_blocks_found++;
+            if (free_blocks_found == needed_blocks) break;
+        }
+    }
+    if (free_blocks_found < needed_blocks) {
+        printf("Error: Not enough free blocks\n");
+        return -1;
+    }
+
+    // Mark the found inode as occupied and copy the file size
+    bytemaps->bmap_inodes[dst_inode_num] = 1;
+    if (superblock->s_free_inodes_count > 0) {
+        superblock->s_free_inodes_count--;
+    }
+    dst_inode->file_size = src_inode->file_size;
+
+    // Initialize the block pointers of the new inode with the value NULL_BLOCK.
+    for (int i = 0; i < MAX_INODE_BLOCKS; i++) {
+        dst_inode->i_block[i] = NULL_BLOCK;
+    }
+
+    // For each block of the source file, we find the first available block and copy the data
+    int search_start = FIRST_DATA_BLOCK;
+    for (int i = 0; i < needed_blocks; i++) {
+        unsigned short int src_block = src_inode->i_block[i];
+        int dst_block = -1;
+
+        // Searching for the first free block in the block bitmap
+        for (int b = search_start; b < MAX_PARTITION_BLOCKS; b++) {
+            if (bytemaps->bmap_blocks[b] == 0) {
+                dst_block = b;
+                search_start = b + 1;
+                break;
+            }
+        }
+
+        // Mark the selected block as occupied and update the free block counter
+        bytemaps->bmap_blocks[dst_block] = 1;
+        if (superblock->s_free_blocks_count > 0) {
+            superblock->s_free_blocks_count--;
+        }
+        dst_inode->i_block[i] = (unsigned short int)dst_block;
+
+        // copy the contents
+        memcpy(memory_data[dst_block - FIRST_DATA_BLOCK].data,
+               memory_data[src_block - FIRST_DATA_BLOCK].data,
+               BLOCK_SIZE);
+    }
+
+    // Creating an entry for a new file
+    strcpy(directory[dir_slot].filename, destination_filename);
+    directory[dir_slot].inode_number = (unsigned short int)dst_inode_num;
+
+    printf("file copied successfully\n");
+    return 0;
+}
 
 void SaveInodesAndDirectory(EXT_DIRECTORY_ENTRY *directory,
     EXT_INODE_BLOCK *inode_block,
@@ -388,7 +564,26 @@ int main()
         RemoveFile(directory, &inode_block, &bytemaps, &superblock,
             argument1, partition_file);
         }
-        //Keep adding commands here:
+
+        // bytemaps command: display inode and block byte maps
+        if (strcmp(operation, "bytemaps") == 0) {
+            PrintBytemaps(&bytemaps);
+            continue;
+        }
+
+        // dir command
+        if (strcmp(operation, "dir") == 0) {
+            ListDirectory(directory, &inode_block);
+            continue;
+        }
+
+        // copy command - copying a file and setting a flag to preserve data blocks
+        if (strcmp(operation, "copy") == 0) {
+            if (CopyFile(directory, &inode_block, &bytemaps, &superblock,
+                         memory_data, argument1, argument2, partition_file) == 0) {
+                save_data = 1;
+            }
+        }
 
 
         // Save metadata after rename, remove and copy commands
