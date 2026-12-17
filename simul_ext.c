@@ -534,13 +534,6 @@ int main()
         } while (CheckCommand(command, operation,
                               argument1, argument2) != 0);
 
-        /*Dir command
-        if (strcmp(operation, "dir") == 0) {
-
-            ListDirectory(directory, &inode_block);
-            continue;
-        }*/
-
         //Info command
         if (strcmp(operation, "info") == 0) {
 
